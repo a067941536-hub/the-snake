@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <title>蛇族幻想 - 雙神終焉：凱旋歸來</title>
+    <style>
+        :root { --red: #ff0033; --purple: #d100ff; --gold: #ffd700; --bg: #050000; --cyan: #00ffff; }
+        body, html { margin: 0; padding: 0; background: var(--bg); overflow: hidden; font-family: "Microsoft JhengHei", sans-serif; }
+        canvas { display: block; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+        .boss-ui { position: absolute; top: 30px; left: 50%; transform: translateX(-50%); width: 80%; text-align: center; }
+        #phase-label { color: var(--red); font-size: 16px; letter-spacing: 5px; margin-bottom: 5px; font-weight: bold; text-shadow: 0 0 10px var(--red); }
+        #boss-hp-bar { width: 100%; height: 15px; background: #200; border: 1px solid #444; }
+        #boss-hp-fill { width: 100%; height: 100%; background: var(--red); box-shadow: 0 0 20px var(--red); transition: 0.1s; }
+        .player-status { position: absolute; bottom: 30px; right: 30px; text-align: right; color: #fff; }
+        #p-hp-bar { width: 220px; height: 12px; background: #111; border: 1px solid var(--gold); margin-top: 5px; }
+        #p-hp-fill { width: 100%; height: 100%; background: var(--gold); }
+        #dialog-box { position: absolute; bottom: 15%; left: 50%; transform: translateX(-50%); width: 60%; background: rgba(0, 0, 0, 0.95); border: 2px solid var(--red); padding: 25px; color: #fff; font-size: 20px; z-index: 100; pointer-events: auto; }
+        #death-screen { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(80,0,0,0.95); display: none; flex-direction: column; justify-content: center; align-items: center; z-index: 200; pointer-events: auto; }
+        .restart-btn { background: #fff; color: #000; border: none; padding: 15px 45px; font-size: 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
+
+        /* --- 新增影片層樣式 --- */
+        #video-overlay { 
+            display: none; 
+            position: fixed; 
+            top: 0; left: 0; 
+            width: 100%; height: 100%; 
+            background: black; 
+            z-index: 1000; 
+        }
+        #end-video { width: 100%; height: 100%; object-fit: contain; }
+        #skip-btn { 
+            position: absolute; bottom: 30px; right: 30px; 
+            padding: 10px 20px; background: rgba(255,255,255,0.2); 
+            color: white; border: 1px solid white; cursor: pointer; font-size: 16px;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div id="video-overlay">
+    <video id="end-video">
+        <source src="你的影片連結.mp4" type="video/mp4">
+        您的瀏覽器不支援影片。
+    </video>
+    <div id="skip-btn" onclick="location.reload()">跳過影片回大廳</div>
+</div>
+
+<div id="ui-layer">
+    <div id="boss-ui-group" class="boss-ui">
+        <div id="phase-label">PHASE 1: THE ANCIENT CALAMITY</div>
+        <div id="boss-hp-bar"><div id="boss-hp-fill"></div></div>
+    </div>
+    <div class="player-status">
+        <div id="status-effects" class="status-msg">
+            <div id="silence-warn" style="color:#ff00ff; display:none; font-weight:bold;">⚠️ 弓箭封印 ⚠️</div>
+            <div id="poison-warn" style="color:#00ff66; display:none; font-weight:bold;">☠️ 劇毒侵蝕 ☠️</div>
+        </div>
+        <div style="font-size:14px; color:cyan;">聖水🧪: <span id="p-potions">99</span></div>
+        <div id="p-hp-bar"><div id="p-hp-fill"></div></div>
+    </div>
+</div>
+
+<div id="dialog-box">
+    <div id="dialog-name" style="color:var(--red); font-weight:bold; font-size:24px; margin-bottom:10px;">耶夢加得</div>
+    <div id="dialog-text">凡人，見識這諸神的黃昏吧。</div>
+</div>
+
+<div id="death-screen">
+    <div id="death-msg" style="color:white; font-size:48px; letter-spacing:10px;">戰敗</div>
+    <button class="restart-btn" onclick="location.reload()">再次嘗試</button>
+</div>
+
+<script>
+    const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+    let w, h;
+    const resize = () => { w = canvas.width = window.innerWidth; h = canvas.height = window.innerHeight; };
+    window.addEventListener('resize', resize); resize();
+
+    const WORLD = { width: 3000, height: 3000 };
+    let camX = 0, camY = 0, inDialog = true, dialogStep = 0, currentBossNum = 1, transitioning = false;
+    let bullets = [], bossBullets = [], keys = {}, particles = [], rifts = [];
+    
+    // NPC 與 傳送門 Logic
+    let victoryReached = false;
+    let npc = { x: 0, y: 0, active: false };
+    let portal = { x: 0, y: 0, active: false, pulse: 0 };
+
+    let player = { x: WORLD.width/2, y: WORLD.height*0.7, hp: 1000, maxHp: 1000, potions: 99, size: 22, dead: false, hit: 0, iframe: 0, shootCooldown: 0, silence: 0, poison: 0 };
+    let boss = { x: WORLD.width/2, y: 500, hp: 150000, maxHp: 150000, parts: [], angle: 0, dead: false, shake: 0, phase: 1, color: "#ff0033", charge: 0, dashCooldown: 0, laserAngle: 0, state: 'normal' };
+    for(let i=0; i<60; i++) boss.parts.push({x: boss.x, y: boss.y});
+
+    // --- 新增影片處理函數 ---
+    function playEndingVideo() {
+        const overlay = document.getElementById('video-overlay');
+        const video = document.getElementById('end-video');
+        overlay.style.display = 'block';
+        video.play().catch(() => {
+            video.muted = true; // 處理自動播放攔截
+            video.play();
+        });
+        video.onended = () => location.reload();
+    }
+
+    function nextDialog() {
+        const s1 = [{ name: "耶夢加得", text: "凡人，這片土地的毒素將融化你的骨頭。" }, { name: "耶夢加得", text: "彈幕與毒素，你逃得掉嗎？" }];
+        const s2 = [{ name: "尼德霍格", text: "虛空會修正一切錯誤。" }, { name: "尼德霍格", text: "看見那條白線了嗎？那是你靈魂的終點。" }];
+        const sEnd = [
+            { name: "神秘守護者", text: "難以置信... 兩大古神竟然在你手中隕落。" },
+            { name: "神秘守護者", text: "我是這裡的引路人。凡人，你贏得了回到大廳的權利。" },
+            { name: "神秘守護者", text: "走進後方的傳送陣吧，新的冒險在等著你。" }
+        ];
+
+        let curS;
+        if(victoryReached) curS = sEnd;
+        else curS = (currentBossNum === 1 && !transitioning) ? s1 : s2;
+
+        dialogStep++;
+        if (dialogStep < curS.length) {
+            let s = curS[dialogStep];
+            document.getElementById('dialog-name').innerText = s.name;
+            document.getElementById('dialog-text').innerText = s.text;
+            if(victoryReached) document.getElementById('dialog-name').style.color = "var(--cyan)";
+            else document.getElementById('dialog-name').style.color = (currentBossNum === 1 && !transitioning ? "#ff0033" : "#d100ff");
+        } else {
+            if (transitioning) { currentBossNum = 2; transitioning = false; initBoss2(); }
+            inDialog = false;
+            document.getElementById('dialog-box').style.display = 'none';
+        }
+    }
+
+    function triggerTransition() {
+        transitioning = true; inDialog = true; dialogStep = -1;
+        bossBullets = []; boss.color = "#fff";
+        document.getElementById('dialog-box').style.display = 'block';
+        nextDialog();
+    }
+
+    function initBoss2() {
+        boss.hp = 300000; boss.maxHp = 300000; boss.color = "#d100ff"; boss.state = 'normal';
+        document.getElementById('phase-label').innerText = "VOID GOD: NIDHOGG";
+        document.getElementById('boss-hp-fill').style.background = "#d100ff";
+    }
+
+    function triggerVictory() {
+        victoryReached = true;
+        boss.dead = true;
+        npc.x = boss.parts[0].x;
+        npc.y = boss.parts[0].y;
+        npc.active = true;
+        portal.x = npc.x + 150;
+        portal.y = npc.y + 150;
+        portal.active = true;
+        bossBullets = [];
+        rifts = [];
+        document.getElementById('boss-ui-group').style.display = 'none';
+        inDialog = true;
+        dialogStep = -1;
+        document.getElementById('dialog-box').style.display = 'block';
+        document.getElementById('dialog-box').style.borderColor = "var(--cyan)";
+        nextDialog();
+    }
+
+    function update() {
+        if(inDialog || player.dead || boss.dead) {
+            if(victoryReached && !inDialog) {
+                let distToPortal = Math.hypot(player.x - portal.x, player.y - portal.y);
+                if(distToPortal < 50) {
+                    playEndingVideo(); // 修改：觸碰傳送門播放影片
+                    return; 
+                }
+            }
+            if(!player.dead && !victoryReached) return;
+        }
+
+        if(player.iframe > 0) player.iframe--;
+        if(player.silence > 0) player.silence--;
+        if(player.poison > 0) { player.poison--; if(player.poison % 30 === 0) player.hp -= 20; }
+        
+        document.getElementById('silence-warn').style.display = player.silence > 0 ? 'block' : 'none';
+        document.getElementById('poison-warn').style.display = player.poison > 0 ? 'block' : 'none';
+
+        let speed = 5.5;
+        if(currentBossNum === 2 && boss.hp/boss.maxHp < 0.4 && !boss.dead) {
+            let angleToBoss = Math.atan2(boss.parts[0].y - player.y, boss.parts[0].x - player.x);
+            player.x += Math.cos(angleToBoss) * 1.6; player.y += Math.sin(angleToBoss) * 1.6;
+        }
+        if(keys['KeyW']) player.y -= speed; if(keys['KeyS']) player.y += speed;
+        if(keys['KeyA']) player.x -= speed; if(keys['KeyD']) player.x += speed;
+        player.x = Math.max(player.size, Math.min(WORLD.width - player.size, player.x));
+        player.y = Math.max(player.size, Math.min(WORLD.height - player.size, player.y));
+        camX = player.x - w / 2; camY = player.y - h / 2;
+        camX = Math.max(0, Math.min(WORLD.width - w, camX)); camY = Math.max(0, Math.min(WORLD.height - h, camY));
+
+        if(keys['Space'] && player.shootCooldown <= 0 && player.silence <= 0 && !boss.dead) {
+            bullets.push({ x: player.x, y: player.y, vx: 0, vy: -15, life: 200 });
+            player.shootCooldown = 12;
+        }
+        if(player.shootCooldown > 0) player.shootCooldown--;
+
+        bullets.forEach((b, bi) => {
+            let head = boss.parts[0];
+            let angle = Math.atan2(head.y - b.y, head.x - b.x);
+            let curA = Math.atan2(b.vy, b.vx);
+            b.vx = Math.cos(curA + (angle-curA)*0.15) * 18; b.vy = Math.sin(curA + (angle-curA)*0.15) * 18;
+            b.x += b.vx; b.y += b.vy; b.life--;
+            if(Math.hypot(b.x - head.x, b.y - head.y) < 65) {
+                boss.hp -= (boss.state === 'charging' ? 100 : 550); bullets.splice(bi, 1);
+            } else if(b.life <= 0) bullets.splice(bi, 1);
+        });
+
+        if(!boss.dead) {
+            let head = boss.parts[0];
+            if (currentBossNum === 1) {
+                const hpRatio = boss.hp / boss.maxHp;
+                if (hpRatio < 0.3) boss.phase = 3; else if (hpRatio < 0.7) boss.phase = 2;
+                let bSpeed = 3.5 + (boss.phase * 1.5);
+                if (boss.phase === 3) {
+                    boss.dashCooldown++;
+                    if (boss.dashCooldown > 110) { bSpeed *= 9; if (boss.dashCooldown > 125) boss.dashCooldown = 0; }
+                }
+                let a = Math.atan2(player.y - head.y, player.x - head.x);
+                head.x += Math.cos(a) * bSpeed; head.y += Math.sin(a) * bSpeed;
+                boss.angle += 0.08 * boss.phase;
+
+                if(Date.now() % (boss.phase === 3 ? 350 : 600) < 35) {
+                    let count = 12 + (boss.phase * 6);
+                    for(let i=0; i<count; i++){
+                        let aa = (i/count)*Math.PI*2 + boss.angle;
+                        bossBullets.push({x: head.x, y: head.y, vx: Math.cos(aa)*(5 + boss.phase), vy: Math.sin(aa)*(5 + boss.phase), c: "#ff0033", dmg: 80});
+                    }
+                }
+                if (Date.now() % 5 === 0) particles.push({x: boss.parts[Math.floor(Math.random()*boss.parts.length)].x, y: boss.parts[Math.floor(Math.random()*boss.parts.length)].y, life: 100, type: 'poison'});
+                if(boss.hp <= 0 && !transitioning) triggerTransition();
+            } else {
+                if (boss.state === 'normal') {
+                    let a = Math.atan2(player.y - head.y, player.x - head.x);
+                    let d = Math.hypot(player.x - head.x, player.y - head.y);
+                    head.x += Math.cos(a) * (d < 120 ? 1.5 : 5.5); head.y += Math.sin(a) * (d < 120 ? 1.5 : 5.5);
+                    if (d < 80 && player.iframe <= 0) { player.poison = 350; player.hp -= 50; player.iframe = 30; }
+                    if (Date.now() % 1800 < 20) rifts.push({x: head.x, y: head.y, life: 400, exploded: false});
+                    boss.charge++;
+                    if (boss.charge > 250) { boss.state = 'charging'; boss.charge = 0; boss.laserAngle = a; }
+                } else if (boss.state === 'charging') {
+                    boss.charge++;
+                    let targetA = Math.atan2(player.y - head.y, player.x - head.x);
+                    let diff = targetA - boss.laserAngle;
+                    while(diff < -Math.PI) diff += Math.PI*2; while(diff > Math.PI) diff -= Math.PI*2;
+                    boss.laserAngle += diff * 0.045;
+                    if (boss.charge > 85) { boss.state = 'firing'; boss.charge = 0; }
+                } else if (boss.state === 'firing') {
+                    boss.charge++;
+                    let pA = Math.atan2(player.y - head.y, player.x - head.x);
+                    if (Math.abs(pA - boss.laserAngle) < 0.22 && Math.hypot(player.x-head.x, player.y-head.y) < 2600) player.hp = 0;
+                    if (boss.charge > 65) { boss.state = 'normal'; boss.charge = 0; }
+                }
+                if(boss.hp <= 0) triggerVictory();
+            }
+
+            for(let i=boss.parts.length-1; i>0; i--) {
+                boss.parts[i].x += (boss.parts[i-1].x - boss.parts[i].x) * 0.2;
+                boss.parts[i].y += (boss.parts[i-1].y - boss.parts[i].y) * 0.2;
+            }
+
+            bossBullets.forEach((bb, bbi) => {
+                bb.x += bb.vx; bb.y += bb.vy;
+                if(Math.hypot(bb.x - player.x, bb.y - player.y) < 28 && player.iframe <= 0) {
+                    player.hp -= (bb.dmg || 80); player.iframe = 20; bossBullets.splice(bbi, 1);
+                }
+            });
+        }
+
+        rifts.forEach((r, ri) => {
+            r.life--;
+            if (!r.exploded && Math.hypot(r.x - player.x, r.y - player.y) < 120) { r.exploded = true; r.life = 30; player.silence = 300; }
+            if (r.life <= 0) rifts.splice(ri, 1);
+        });
+
+        if(player.hp <= 0) { player.dead = true; document.getElementById('death-screen').style.display = 'flex'; }
+        document.getElementById('boss-hp-fill').style.width = (boss.hp/boss.maxHp*100) + "%";
+        document.getElementById('p-hp-fill').style.width = (player.hp/player.maxHp*100) + "%";
+    }
+
+    function draw() {
+        ctx.fillStyle = "#050000"; ctx.fillRect(0, 0, w, h);
+        ctx.save(); ctx.translate(-camX, -camY);
+
+        if (victoryReached) {
+            ctx.fillStyle = "var(--cyan)";
+            ctx.beginPath();
+            ctx.arc(npc.x, npc.y, 25, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = "white"; ctx.fillText("神秘守護者", npc.x - 30, npc.y - 40);
+
+            portal.pulse = 50 + Math.sin(Date.now() / 200) * 10;
+            let g = ctx.createRadialGradient(portal.x, portal.y, 5, portal.x, portal.y, portal.pulse);
+            g.addColorStop(0, "white"); g.addColorStop(0.4, "cyan"); g.addColorStop(1, "transparent");
+            ctx.fillStyle = g;
+            ctx.beginPath(); ctx.arc(portal.x, portal.y, portal.pulse, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = "white"; ctx.fillText("回歸傳送陣", portal.x - 30, portal.y - 70);
+        }
+
+        rifts.forEach(r => {
+            ctx.fillStyle = r.exploded ? "rgba(255, 0, 255, 0.4)" : "rgba(40, 0, 80, 0.8)";
+            ctx.beginPath(); ctx.arc(r.x, r.y, r.exploded ? 130 : 35 + Math.sin(Date.now()/100)*8, 0, Math.PI*2); ctx.fill();
+        });
+
+        particles.forEach(p => {
+            ctx.fillStyle = `rgba(0, 255, 102, ${p.life/100})`;
+            ctx.beginPath(); ctx.arc(p.x, p.y, 18, 0, Math.PI*2); ctx.fill();
+        });
+
+        if(!boss.dead) {
+            if (boss.state === 'firing') {
+                ctx.strokeStyle = "white"; ctx.lineWidth = 110; ctx.beginPath(); ctx.moveTo(boss.parts[0].x, boss.parts[0].y);
+                ctx.lineTo(boss.parts[0].x + Math.cos(boss.laserAngle)*2800, boss.parts[0].y + Math.sin(boss.laserAngle)*2800);
+                ctx.stroke();
+            } else if (boss.state === 'charging') {
+                ctx.strokeStyle = "rgba(255, 255, 255, 0.2)"; ctx.lineWidth = 100; ctx.setLineDash([20, 20]);
+                ctx.beginPath(); ctx.moveTo(boss.parts[0].x, boss.parts[0].y);
+                ctx.lineTo(boss.parts[0].x + Math.cos(boss.laserAngle)*2800, boss.parts[0].y + Math.sin(boss.laserAngle)*2800);
+                ctx.stroke(); ctx.setLineDash([]);
+            }
+            boss.parts.forEach((p, i) => {
+                ctx.fillStyle = (boss.state === 'charging' && i === 0) ? "white" : boss.color;
+                ctx.beginPath(); ctx.arc(p.x, p.y, 65 - i, 0, Math.PI*2); ctx.fill();
+            });
+        }
+
+        bullets.forEach(b => { ctx.fillStyle = "cyan"; ctx.beginPath(); ctx.arc(b.x, b.y, 6, 0, Math.PI*2); ctx.fill(); });
+        bossBullets.forEach(bb => { ctx.fillStyle = bb.c; ctx.beginPath(); ctx.arc(bb.x, bb.y, 10, 0, Math.PI*2); ctx.fill(); });
+
+        if(player.iframe % 4 < 2) {
+            ctx.save(); ctx.translate(player.x, player.y);
+            ctx.fillStyle = player.poison > 0 ? "#00ff66" : (player.silence > 0 ? "#555" : "gold");
+            ctx.beginPath(); ctx.arc(0, 0, player.size, 0, Math.PI*2); ctx.fill();
+            ctx.restore();
+        }
+        ctx.restore();
+        update();
+        requestAnimationFrame(draw);
+    }
+
+    window.addEventListener('keydown', e => {
+        if (inDialog && (e.code === 'Space' || e.code === 'Enter')) { nextDialog(); return; }
+        keys[e.code] = true;
+        if(e.code === 'KeyE' && player.potions > 0) {
+            player.hp = Math.min(player.maxHp, player.hp + 500); player.potions--; player.poison = 0;
+            document.getElementById('p-potions').innerText = player.potions;
+        }
+    });
+    window.addEventListener('keyup', e => keys[e.code] = false);
+    window.addEventListener('mousedown', () => { if(inDialog) nextDialog(); });
+    draw();
+</script>
+</body>
+</html>
